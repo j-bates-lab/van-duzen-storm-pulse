@@ -1,0 +1,2221 @@
+---
+title: "Storm Pulse Through the Van Duzen River Watershed"
+subtitle: "Advanced Watershed Analysis"
+author: "Jacob Bates"
+date: "2026-12-08"
+date-format: "MMMM D, YYYY"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+San Diego State University  
+GEOG 576 — Advanced Watershed Analysis  
+Instructor: Dr. Justin Bissell  
+Fall 2026
+
+```{r}
+#| label: setup
+
+library(sf)
+library(ggplot2)
+library(data.table)
+library(igraph)
+library(scales)
+library(ggspatial)
+library(knitr)
+
+# Establish relative paths to project datasets.
+
+gpkg_file <- "data/Van_Duzen_Final_Project.gpkg"
+
+event_file <-
+  "data/VanDuzen_January_2016_Hourly_Event_Data.csv"
+
+effective_file <-
+  "data/event_with_effective_precipitation.csv"
+
+routing_file <-
+  "data/VanDuzen_Network_Pulse_Routing.csv"
+
+animation_file <-
+  "outputs/VanDuzen_Storm_Pulse_Animation.mp4"
+
+static_animation_file <-
+  "figures/VanDuzen_Storm_Pulse_Static_Test_Hr_11.jpg"
+
+
+# Confirm that all required project files exist.
+
+required_files <- c(
+  gpkg_file,
+  event_file,
+  effective_file,
+  routing_file,
+  animation_file,
+  static_animation_file
+)
+
+stopifnot(
+  all(file.exists(required_files))
+)
+
+
+# Standardize timestamps to UTC.
+
+parse_utc <- function(x) {
+
+  if (inherits(x, "POSIXt")) {
+
+    return(
+      as.POSIXct(
+        as.numeric(x),
+        origin = "1970-01-01",
+        tz = "UTC"
+      )
+    )
+
+  }
+
+  x <- as.character(x)
+
+  x <- sub("T", " ", x, fixed = TRUE)
+
+  x <- sub(
+    "(Z|\\+00:00| UTC)$",
+    "",
+    x
+  )
+
+  as.POSIXct(
+    x,
+    format = "%Y-%m-%d %H:%M:%S",
+    tz = "UTC"
+  )
+
+}
+
+
+# Format UTC timestamps for reporting.
+
+format_utc <- function(x) {
+
+  format(
+    x,
+    "%d %B %Y, %H:%M UTC",
+    tz = "UTC"
+  )
+
+}
+
+
+# Establish consistent graphical styling.
+
+navy <- "#173650"
+
+secondary_text <- "#53677A"
+
+boundary_color <- "#8393A1"
+
+basin_fill <- "#F8FAFB"
+
+gage_color <- "#B43D37"
+
+precip_color <- "#65B4DE"
+
+grid_color <- "#E7EDF2"
+
+report_theme <- theme_minimal(
+  base_size = 12
+) +
+  theme(
+    plot.title = element_text(
+      color = navy,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(
+      color = secondary_text
+    ),
+    axis.title = element_text(
+      color = navy
+    ),
+    axis.text = element_text(
+      color = secondary_text
+    ),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(
+      color = grid_color
+    ),
+    plot.background = element_rect(
+      fill = "white",
+      color = NA
+    )
+  )
+```
+
+
+# Introduction and Study Area
+
+This project develops a reproducible, one-dimensional
+visualization of a storm pulse moving through a synthetic
+stream network in the Van Duzen River watershed of northern
+California.
+
+The analysis integrates hourly observed precipitation,
+observed discharge, a high-resolution DEM-derived stream
+network, calculated effective precipitation, and a
+length-based effective travel-time model.
+
+The study area consists of one watershed delineated upstream
+of USGS streamgage 11478500. Hourly precipitation observations
+were obtained from the California Data Exchange Center
+(CDEC) Bridgeville station (BGV).
+
+The principal objective is to demonstrate how a common
+basin-wide effective precipitation signal can be translated
+through a connected stream network using simplified
+downstream arrival times.
+
+The project does not estimate physical flow velocity,
+channel depth, flood inundation, or absolute discharge
+within individual stream reaches.
+
+
+```{r}
+#| label: study-area
+
+# Import the validated spatial datasets.
+
+reaches <- st_read(
+  gpkg_file,
+  layer = "reaches",
+  quiet = TRUE
+)
+
+gage <- st_read(
+  gpkg_file,
+  layer = "gage",
+  quiet = TRUE
+)
+
+boundary <- st_read(
+  gpkg_file,
+  layer = "watershed_boundary",
+  quiet = TRUE
+)
+
+
+# Confirm the projected coordinate reference system.
+
+stopifnot(
+  st_crs(reaches)$epsg == 26910,
+  st_crs(reaches) == st_crs(gage),
+  st_crs(reaches) == st_crs(boundary),
+  nrow(gage) == 1L
+)
+
+
+# Dissolve watershed boundary features.
+
+basin <- st_union(
+  st_geometry(boundary)
+)
+
+basin_sf <- st_sf(
+  geometry = basin
+)
+
+
+# Calculate watershed area.
+
+basin_area_m2 <- as.numeric(
+  st_area(basin)
+)
+
+basin_area_km2 <- basin_area_m2 / 1e6
+
+basin_area_mi2 <- basin_area_km2 /
+  2.589988110336
+
+
+stopifnot(
+  abs(basin_area_km2 - 572.8117) < 0.01
+)
+```
+
+The gage-delineated watershed has an area of
+**`r sprintf("%.2f", basin_area_km2)` km²**
+(`r sprintf("%.2f", basin_area_mi2)` mi²).
+
+All spatial analyses use NAD83 / UTM Zone 10N
+(EPSG:26910), a projected coordinate reference system
+with horizontal coordinates measured in meters.
+
+
+# Storm Selection and Data Preparation
+
+## Storm selection
+
+Historical precipitation and discharge records were
+screened to identify major precipitation events.
+
+Candidate major storm events were examined using synchronized hourly precipitation and discharge hydrographs. A distinct precipitation pulse within the January 2016 storm sequence was selected under direct instructor guidance and confirmed during review of the completed storm-pulse animation.
+
+The selected analytical event extends from January 17,
+2016, at 09:00 UTC through January 18, 2016, at 22:00 UTC.
+
+This window contains the selected precipitation pulse,
+the corresponding observed discharge peak, and a portion
+of the subsequent discharge recession.
+
+## Precipitation and discharge preparation
+
+Hourly precipitation was obtained from CDEC Bridgeville
+station BGV, sensor 16.
+
+The cumulative tipping-bucket precipitation record was
+converted to hourly precipitation increments using
+differences between consecutive valid observations.
+
+Quality-control procedures screened missing observations,
+duplicate timestamps, non-hourly intervals, source flags,
+counter decreases, and unusually large increments.
+
+Questionable precipitation increments were not treated
+as valid zero-precipitation observations.
+
+Precipitation timestamps were standardized to UTC before
+alignment with the USGS discharge observations.
+
+Precipitation was converted from inches to millimeters:
+
+$$
+P_{\mathrm{mm}} = P_{\mathrm{in}} \times 25.4
+$$
+
+Discharge was converted from cubic feet per second to
+cubic meters per second:
+
+$$
+Q_{\mathrm{m^3/s}} =
+Q_{\mathrm{ft^3/s}} \times 0.028316846592
+$$
+
+All subsequent event calculations use hourly UTC
+timestamps and SI measurement units.
+
+
+```{r}
+#| label: event-data
+
+# Import the prepared hydrological observations.
+
+observations <- read.csv(
+  event_file,
+  stringsAsFactors = FALSE
+)
+
+required_event_fields <- c(
+  "time",
+  "precip_mm",
+  "discharge_m3s",
+  "elapsed_hr",
+  "in_event"
+)
+
+stopifnot(
+  all(
+    required_event_fields %in%
+      names(observations)
+  )
+)
+
+
+# Standardize and sort timestamps.
+
+observations$UTC <- parse_utc(
+  observations$time
+)
+
+observations <- observations[
+  order(observations$UTC),
+]
+
+
+# Verify the prepared observation table.
+
+stopifnot(
+  !anyNA(observations$UTC),
+  !anyDuplicated(observations$UTC),
+  !anyNA(observations$in_event),
+  all(is.finite(observations$precip_mm)),
+  all(is.finite(observations$discharge_m3s)),
+  all(observations$precip_mm >= 0),
+  all(observations$discharge_m3s >= 0)
+)
+
+
+# Isolate the selected analytical storm.
+
+storm <- observations[
+  observations$in_event == TRUE,
+]
+
+event_start <- min(storm$UTC)
+
+event_end <- max(storm$UTC)
+
+event_duration_hr <- as.numeric(
+  difftime(
+    event_end,
+    event_start,
+    units = "hours"
+  )
+)
+
+
+# Generate the expected hourly timestamps.
+
+expected_times <- seq(
+  event_start,
+  event_end,
+  by = "hour"
+)
+
+missing_hours <- sum(
+  !expected_times %in% storm$UTC
+)
+
+
+# Verify temporal completeness.
+
+stopifnot(
+  nrow(storm) == 38L,
+  event_duration_hr == 37,
+  missing_hours == 0,
+  !anyDuplicated(storm$UTC),
+  all(
+    as.numeric(storm$UTC) ==
+      as.numeric(expected_times)
+  ),
+  all(storm$elapsed_hr == 0:37)
+)
+
+
+# Calculate observed precipitation and discharge peaks.
+
+rain_peak_index <- which.max(
+  storm$precip_mm
+)
+
+discharge_peak_index <- which.max(
+  storm$discharge_m3s
+)
+
+total_precip_mm <- sum(
+  storm$precip_mm
+)
+
+peak_precip_mm <- storm$precip_mm[
+  rain_peak_index
+]
+
+peak_precip_time <- storm$UTC[
+  rain_peak_index
+]
+
+peak_discharge_m3s <- storm$discharge_m3s[
+  discharge_peak_index
+]
+
+peak_discharge_time <- storm$UTC[
+  discharge_peak_index
+]
+
+
+# Calculate observed peak-to-peak lag.
+
+peak_lag_hr <- as.numeric(
+  difftime(
+    peak_discharge_time,
+    peak_precip_time,
+    units = "hours"
+  )
+)
+
+
+stopifnot(
+  abs(total_precip_mm - 86.36) < 1e-6,
+  abs(peak_precip_mm - 12.192) < 1e-6,
+  abs(peak_discharge_m3s - 911.0945) < 0.001,
+  peak_lag_hr == 11
+)
+```
+
+## Data completeness
+
+The selected analytical event contains
+`r nrow(storm)` hourly observations spanning
+`r event_duration_hr` elapsed hours.
+
+The difference between observation count and elapsed
+duration results from including both the initial and final
+hourly timestamps.
+
+The selected event contains `r missing_hours` missing hourly
+timestamps and no duplicate timestamps or missing
+precipitation or discharge values.
+
+
+```{r}
+#| label: event-completeness-table
+
+event_summary <- data.frame(
+  Characteristic = c(
+    "Analytical event start",
+    "Analytical event end",
+    "Elapsed duration",
+    "Hourly observations",
+    "Time step",
+    "Time zone",
+    "Missing hourly timestamps",
+    "Duplicate timestamps",
+    "Missing precipitation values",
+    "Missing discharge values"
+  ),
+  Value = c(
+    format_utc(event_start),
+    format_utc(event_end),
+    paste(event_duration_hr, "hours"),
+    nrow(storm),
+    "1 hour",
+    "UTC",
+    missing_hours,
+    sum(duplicated(storm$UTC)),
+    sum(is.na(storm$precip_mm)),
+    sum(is.na(storm$discharge_m3s))
+  )
+)
+
+knitr::kable(
+  event_summary,
+  caption = "Selected analytical storm and data completeness."
+)
+```
+
+## Baseflow treatment
+
+Observed discharge includes contributions from both direct
+storm runoff and underlying baseflow.
+
+A constrained linear baseflow separation was applied to
+estimate direct runoff associated with the selected event.
+
+The initial baseflow estimate is a straight line connecting
+the observed discharge values at the beginning and end of
+the analytical event.
+
+To prevent negative direct runoff, the estimated baseflow
+at each hourly observation is constrained so that it
+cannot exceed observed discharge.
+
+Direct runoff discharge is calculated as:
+
+$$
+Q_d(t) = Q(t) - Q_b(t)
+$$
+
+where:
+
+- $Q(t)$ is observed discharge;
+- $Q_b(t)$ is estimated baseflow;
+- $Q_d(t)$ is estimated direct runoff discharge.
+
+Discharge volumes are calculated using trapezoidal
+integration over the hourly observation intervals.
+
+
+```{r}
+#| label: baseflow-calculation
+
+Q <- storm$discharge_m3s
+
+baseflow_linear <- seq(
+  from = Q[1],
+  to = Q[length(Q)],
+  length.out = length(Q)
+)
+
+baseflow_adjustments <- sum(
+  baseflow_linear > Q
+)
+
+baseflow <- pmin(
+  baseflow_linear,
+  Q
+)
+
+direct_runoff <- Q - baseflow
+
+
+# Calculate actual observation interval durations.
+
+interval_seconds <- as.numeric(
+  diff(storm$UTC),
+  units = "secs"
+)
+
+stopifnot(
+  all(interval_seconds == 3600)
+)
+
+
+# Integrate hourly discharge using the trapezoidal rule.
+
+integrate_discharge <- function(q, dt) {
+
+  stopifnot(
+    length(dt) == length(q) - 1L
+  )
+
+  sum(
+    (
+      head(q, -1) +
+        tail(q, -1)
+    ) / 2 * dt
+  )
+
+}
+
+
+# Calculate event discharge volumes.
+
+observed_volume_m3 <- integrate_discharge(
+  Q,
+  interval_seconds
+)
+
+baseflow_volume_m3 <- integrate_discharge(
+  baseflow,
+  interval_seconds
+)
+
+direct_runoff_volume_m3 <- integrate_discharge(
+  direct_runoff,
+  interval_seconds
+)
+
+
+# Confirm nonnegative direct runoff and volume balance.
+
+stopifnot(
+  all(baseflow >= 0),
+  all(baseflow <= Q),
+  all(direct_runoff >= 0),
+  abs(
+    observed_volume_m3 -
+      baseflow_volume_m3 -
+      direct_runoff_volume_m3
+  ) < 0.01
+)
+```
+
+The constrained linear separation provides a transparent
+event-scale estimate of direct runoff rather than an
+independent measurement of groundwater contributions.
+
+The incomplete discharge recession at the end of the
+analytical event introduces uncertainty into the estimated
+baseflow and direct runoff volumes.
+
+
+# Synthetic Stream Network
+
+## DEM preparation and watershed delineation
+
+The synthetic stream network was developed in ArcGIS Pro
+using high-resolution lidar-derived elevation data obtained
+through the USGS National Map LiDAR Explorer.
+
+The elevation-processing workflow included preparation
+of a DEM mosaic, extraction to the study-area extent,
+depression filling, flow-direction calculation, and
+flow-accumulation calculation.
+
+A stream-initiation threshold of 9,000 contributing
+one-square-meter DEM cells was selected using the
+flow-accumulation values associated with ten interpreted
+channel-head locations.
+
+The discharge-gage location was used to establish the
+downstream watershed outlet. The final watershed and
+stream network represent the contributing area upstream
+of that outlet.
+
+The synthetic network was classified using the Strahler
+stream-order method and exported to a GeoPackage.
+
+## Reach attributes
+
+Each stream reach contains identifying, topological,
+geometric, and elevation-derived attributes.
+
+| Field | Definition | Units |
+|---|---|---|
+| `reach_id` | Unique stream-reach identifier | Identifier |
+| `from_node` | Upstream endpoint node | Identifier |
+| `to_node` | Downstream endpoint node | Identifier |
+| `strahler_order` | Strahler stream-order classification | Order |
+| `length_m` | Projected reach geometry length | m |
+| `elev_up_m` | Upstream endpoint elevation | m |
+| `elev_dn_m` | Downstream endpoint elevation | m |
+| `slope_dec` | Reach slope as a dimensionless gradient | m/m |
+| `slope_pct` | Reach slope expressed as a percentage | % |
+
+Reach lengths were calculated from the projected
+stream-line geometries.
+
+Upstream and downstream endpoint elevations were
+extracted from the DEM.
+
+Reach slope was calculated using endpoint elevation
+difference divided by reach length:
+
+$$
+S_r =
+\frac{z_{\mathrm{up},r}-z_{\mathrm{down},r}}{L_r}
+$$
+
+Percentage slope was calculated as:
+
+$$
+S_{\%,r} = 100S_r
+$$
+
+These endpoint-derived slopes were retained as descriptive
+network attributes. They were not used to estimate
+physical velocity or determine storm-pulse travel time.
+
+
+```{r}
+#| label: network-attributes
+
+required_reach_fields <- c(
+  "reach_id",
+  "from_node",
+  "to_node",
+  "strahler_order",
+  "length_m",
+  "elev_up_m",
+  "elev_dn_m",
+  "slope_dec",
+  "slope_pct"
+)
+
+stopifnot(
+  all(required_reach_fields %in% names(reaches)),
+  nrow(reaches) == 33828L,
+  !anyDuplicated(reaches$reach_id),
+  !anyNA(
+    st_drop_geometry(reaches)[required_reach_fields]
+  ),
+  all(reaches$length_m > 0),
+  all(reaches$strahler_order %in% 1:8)
+)
+
+
+# Verify the stored geometric reach lengths.
+
+geometry_lengths_m <- as.numeric(
+  st_length(reaches)
+)
+
+length_difference_m <- max(
+  abs(
+    geometry_lengths_m -
+      reaches$length_m
+  )
+)
+
+
+# Verify slope attributes.
+
+calculated_slope_dec <- (
+  reaches$elev_up_m -
+    reaches$elev_dn_m
+) / reaches$length_m
+
+calculated_slope_pct <-
+  calculated_slope_dec * 100
+
+stopifnot(
+  max(
+    abs(
+      reaches$slope_dec -
+        calculated_slope_dec
+    )
+  ) < 1e-5,
+  max(
+    abs(
+      reaches$slope_pct -
+        calculated_slope_pct
+    )
+  ) < 0.001
+)
+
+
+# Summarize reach lengths and slopes.
+
+length_range_m <- range(
+  reaches$length_m
+)
+
+slope_range_dec <- range(
+  reaches$slope_dec
+)
+
+slope_range_pct <- range(
+  reaches$slope_pct
+)
+
+negative_slopes <- sum(
+  reaches$slope_pct < 0
+)
+
+zero_slopes <- sum(
+  reaches$slope_pct == 0
+)
+
+
+network_summary <- data.frame(
+  Attribute = c(
+    "Stream reaches",
+    "Minimum Strahler order",
+    "Maximum Strahler order",
+    "Minimum reach length (m)",
+    "Maximum reach length (m)",
+    "Minimum decimal slope",
+    "Maximum decimal slope",
+    "Minimum percentage slope",
+    "Maximum percentage slope",
+    "Negative endpoint slopes",
+    "Zero endpoint slopes"
+  ),
+  Value = c(
+    nrow(reaches),
+    min(reaches$strahler_order),
+    max(reaches$strahler_order),
+    round(length_range_m[1], 4),
+    round(length_range_m[2], 4),
+    round(slope_range_dec[1], 6),
+    round(slope_range_dec[2], 6),
+    round(slope_range_pct[1], 4),
+    round(slope_range_pct[2], 4),
+    negative_slopes,
+    zero_slopes
+  )
+)
+
+knitr::kable(
+  network_summary,
+  caption = "Synthetic stream-network characteristics."
+)
+```
+
+Negative and unusually steep endpoint slopes may result
+from local DEM variability, the use of short stream reaches,
+and differences between raw endpoint elevations and
+hydrologically conditioned flow paths.
+
+Because the routing model uses reach length rather than
+slope, these values do not directly determine the effective
+travel-time calculations.
+
+## Network connectivity
+
+The synthetic network was represented as a directed graph
+in which every reach connects an upstream node to a
+downstream node.
+
+Headwater reaches are identified as reaches whose upstream
+nodes have no incoming stream reaches.
+
+The terminal gage reach is identified by the absence
+of further downstream connections.
+
+
+```{r}
+#| label: network-connectivity
+
+network_attributes <- st_drop_geometry(
+  reaches
+)
+
+edges <- data.frame(
+  from = as.character(
+    network_attributes$from_node
+  ),
+  to = as.character(
+    network_attributes$to_node
+  ),
+  reach_id = network_attributes$reach_id,
+  length_m = network_attributes$length_m
+)
+
+
+# Construct the directed stream network.
+
+network_graph <- igraph::graph_from_data_frame(
+  edges,
+  directed = TRUE
+)
+
+node_count <- igraph::vcount(
+  network_graph
+)
+
+reach_count <- igraph::ecount(
+  network_graph
+)
+
+
+# Identify upstream and downstream node degrees.
+
+in_degree <- igraph::degree(
+  network_graph,
+  mode = "in"
+)
+
+out_degree <- igraph::degree(
+  network_graph,
+  mode = "out"
+)
+
+headwater_nodes <- names(
+  in_degree
+)[in_degree == 0]
+
+outlet_nodes <- names(
+  out_degree
+)[out_degree == 0]
+
+
+# Identify headwater and terminal reaches.
+
+headwater_reach_ids <- edges$reach_id[
+  edges$from %in% headwater_nodes
+]
+
+terminal_reach_ids <- edges$reach_id[
+  edges$to %in% outlet_nodes
+]
+
+
+# Verify graph connectivity and direction.
+
+connected_components <- igraph::components(
+  network_graph,
+  mode = "weak"
+)$no
+
+acyclic_network <- igraph::is_dag(
+  network_graph
+)
+
+branching_nodes <- sum(
+  out_degree > 1
+)
+
+
+stopifnot(
+  node_count == 33829L,
+  reach_count == 33828L,
+  length(headwater_reach_ids) == 16938L,
+  connected_components == 1L,
+  acyclic_network,
+  branching_nodes == 0L,
+  length(outlet_nodes) == 1L,
+  length(terminal_reach_ids) == 1L,
+  terminal_reach_ids == 8852
+)
+
+
+connectivity_summary <- data.frame(
+  Characteristic = c(
+    "Network nodes",
+    "Directed reaches",
+    "Headwater reaches",
+    "Weakly connected components",
+    "Directed acyclic graph",
+    "Nodes with multiple downstream branches",
+    "Terminal outlet node",
+    "Terminal gage reach"
+  ),
+  Value = c(
+    node_count,
+    reach_count,
+    length(headwater_reach_ids),
+    connected_components,
+    acyclic_network,
+    branching_nodes,
+    outlet_nodes,
+    terminal_reach_ids
+  )
+)
+
+knitr::kable(
+  connectivity_summary,
+  caption = "Directed network connectivity verification."
+)
+```
+
+The network contains one connected component and no
+directed cycles. All reaches are connected through
+downstream pathways to a single terminal outlet.
+
+The terminal gage reach is reach
+`r terminal_reach_ids`, associated with downstream node
+`r outlet_nodes`.
+
+## Static network map
+
+```{r}
+#| label: fig-network
+#| fig-cap: "Synthetic stream network classified by Strahler order within the gage-delineated Van Duzen River watershed."
+#| fig-width: 10
+#| fig-height: 7
+#| dpi: 300
+
+reaches$order_factor <- factor(
+  reaches$strahler_order,
+  levels = 1:8
+)
+
+map_reaches <- reaches[
+  order(reaches$strahler_order),
+]
+
+order_widths <- c(
+  "1" = 0.10,
+  "2" = 0.15,
+  "3" = 0.22,
+  "4" = 0.32,
+  "5" = 0.46,
+  "6" = 0.64,
+  "7" = 0.88,
+  "8" = 1.20
+)
+
+
+ggplot() +
+
+  geom_sf(
+    data = basin_sf,
+    fill = basin_fill,
+    color = boundary_color,
+    linewidth = 0.5
+  ) +
+
+  geom_sf(
+    data = map_reaches,
+    aes(linewidth = order_factor),
+    color = "#216DA5"
+  ) +
+
+  geom_sf(
+    data = gage,
+    aes(shape = "USGS streamgage 11478500"),
+    fill = gage_color,
+    color = "white",
+    size = 4,
+    stroke = 0.6
+  ) +
+
+  scale_linewidth_manual(
+    name = "Strahler stream order",
+    values = order_widths,
+    drop = FALSE
+  ) +
+
+  scale_shape_manual(
+    name = NULL,
+    values = c(
+      "USGS streamgage 11478500" = 21
+    )
+  ) +
+
+  ggspatial::annotation_scale(
+    location = "bl",
+    width_hint = 0.25,
+    unit_category = "metric"
+  ) +
+
+  ggspatial::annotation_north_arrow(
+    location = "tr",
+    which_north = "true",
+    style =
+      ggspatial::north_arrow_orienteering()
+  ) +
+
+  coord_sf(
+    crs = st_crs(26910),
+    datum = NA
+  ) +
+
+  labs(
+    title = "Van Duzen River Synthetic Stream Network",
+    subtitle = paste0(
+      sprintf("%.2f", basin_area_km2),
+      " km² | ",
+      scales::comma(nrow(reaches)),
+      " stream reaches"
+    ),
+    caption = paste0(
+      "Sources: USGS National Map LiDAR Explorer; ",
+      "USGS streamgage 11478500."
+    )
+  ) +
+
+  theme_void(base_size = 12) +
+
+  theme(
+    plot.title = element_text(
+      color = navy,
+      face = "bold",
+      size = 17
+    ),
+    plot.subtitle = element_text(
+      color = secondary_text
+    ),
+    plot.caption = element_text(
+      color = secondary_text
+    ),
+    legend.position = "right",
+    plot.margin = margin(
+      12, 12, 12, 12
+    )
+  )
+```
+
+
+# Effective Precipitation
+
+Effective precipitation represents the portion of observed
+precipitation treated as direct storm runoff within the
+simplified event-scale model.
+
+One basin-wide runoff coefficient was estimated using
+the direct runoff volume, watershed area, and total
+observed storm precipitation.
+
+Direct runoff depth is calculated as:
+
+$$
+R_d =
+\frac{V_d}{A}\times 1000
+$$
+
+where $V_d$ is direct runoff volume in cubic meters and
+$A$ is watershed area in square meters.
+
+The basin-wide runoff coefficient is:
+
+$$
+C = \frac{R_d}{P_{\mathrm{total}}}
+$$
+
+Hourly effective precipitation is then calculated as:
+
+$$
+P_e(t) = CP(t)
+$$
+
+where $P(t)$ is observed hourly precipitation and
+$P_e(t)$ is calculated hourly effective precipitation.
+
+Effective precipitation is not a separately observed
+precipitation dataset.
+
+
+```{r}
+#| label: effective-precipitation
+
+# Calculate event direct runoff depth.
+
+direct_runoff_depth_mm <-
+  direct_runoff_volume_m3 /
+  basin_area_m2 * 1000
+
+
+# Calculate the basin-wide runoff coefficient.
+
+runoff_coefficient <-
+  direct_runoff_depth_mm /
+  total_precip_mm
+
+
+stopifnot(
+  is.finite(runoff_coefficient),
+  runoff_coefficient >= 0,
+  runoff_coefficient <= 1
+)
+
+
+# Import the calculated effective precipitation dataset.
+
+effective <- read.csv(
+  effective_file,
+  stringsAsFactors = FALSE
+)
+
+effective$UTC <- parse_utc(
+  effective$time
+)
+
+effective <- effective[
+  order(effective$UTC),
+]
+
+
+# Verify the existing effective precipitation results.
+
+stopifnot(
+  nrow(effective) == nrow(storm),
+  all(
+    as.numeric(effective$UTC) ==
+      as.numeric(storm$UTC)
+  ),
+  all(
+    abs(
+      effective$precip_mm -
+        storm$precip_mm
+    ) < 1e-8
+  ),
+  all(
+    effective$effective_precipitation_mm >= 0
+  ),
+  all(
+    effective$effective_precipitation_mm <=
+      effective$precip_mm + 1e-8
+  ),
+  all(
+    abs(
+      effective$runoff_coefficient -
+        runoff_coefficient
+    ) < 1e-6
+  ),
+  max(
+    abs(
+      effective$effective_precipitation_mm -
+        runoff_coefficient *
+        effective$precip_mm
+    )
+  ) < 1e-6
+)
+
+
+# Summarize calculated effective precipitation.
+
+total_effective_mm <- sum(
+  effective$effective_precipitation_mm
+)
+
+peak_effective_index <- which.max(
+  effective$effective_precipitation_mm
+)
+
+peak_effective_mm <-
+  effective$effective_precipitation_mm[
+    peak_effective_index
+  ]
+
+peak_effective_time <- effective$UTC[
+  peak_effective_index
+]
+
+
+effective_summary <- data.frame(
+  Metric = c(
+    "Observed precipitation (mm)",
+    "Estimated direct runoff depth (mm)",
+    "Basin-wide runoff coefficient",
+    "Effective precipitation total (mm)",
+    "Maximum effective precipitation (mm/hr)",
+    "Maximum effective precipitation time"
+  ),
+  Value = c(
+    sprintf("%.4f", total_precip_mm),
+    sprintf("%.4f", direct_runoff_depth_mm),
+    sprintf("%.6f", runoff_coefficient),
+    sprintf("%.4f", total_effective_mm),
+    sprintf("%.4f", peak_effective_mm),
+    format_utc(peak_effective_time)
+  )
+)
+
+knitr::kable(
+  effective_summary,
+  caption = "Calculated effective precipitation characteristics."
+)
+```
+
+The estimated runoff coefficient is
+**`r sprintf("%.4f", runoff_coefficient)`**,
+corresponding to approximately
+`r sprintf("%.2f", runoff_coefficient * 100)`%
+of the observed storm precipitation.
+
+This coefficient is applied uniformly to the entire
+selected watershed and remains constant throughout
+the analytical event.
+
+
+# Length-Based Pulse Routing
+
+## Effective travel-time assumption
+
+The synthetic stream network is used to translate the
+basin-wide effective precipitation signal downstream.
+
+The observed rainfall-to-discharge peak lag of
+`r peak_lag_hr` hours was adopted as the effective
+travel-time reference for the longest connected
+headwater-to-gage pathway.
+
+This reference is an assumed model timing constraint,
+not a direct measurement of water travel time.
+
+The effective travel-time coefficient is defined as:
+
+$$
+\alpha = \frac{T_{\mathrm{ref}}}{L_{\max}}
+$$
+
+where $T_{\mathrm{ref}}$ is the assumed maximum
+effective travel time and $L_{\max}$ is the longest
+connected network pathway length.
+
+## Reach travel time and downstream propagation
+
+Individual reach travel time is calculated as:
+
+$$
+T_r = \alpha L_r
+$$
+
+where $L_r$ is reach length in meters and $\alpha$
+has units of hours per meter.
+
+For a headwater reach, cumulative travel time equals
+its individual reach travel time.
+
+For a downstream reach receiving multiple upstream
+branches, the cumulative travel time is calculated as:
+
+$$
+T_{\mathrm{cum},r} =
+\max(T_{\mathrm{cum,upstream}}) + T_r
+$$
+
+The maximum upstream arrival rule represents the longest
+upstream pathway contributing to the downstream reach.
+
+Fractional individual reach travel times are retained
+during cumulative travel-time calculations.
+
+Only the cumulative travel time used for the hourly
+effective precipitation lookup is rounded to the
+nearest whole hour.
+
+For display time $t$, the earlier source timestamp is:
+
+$$
+t_{\mathrm{source}} =
+t-\mathrm{round}(T_{\mathrm{cum},r})
+$$
+
+The reach-level pulse value is:
+
+$$
+I_r(t)=P_e(t_{\mathrm{source}})
+$$
+
+Source timestamps outside the selected analytical event
+are assigned zero modeled pulse intensity.
+
+This is a model boundary condition, not an assertion
+that precipitation outside the selected storm was zero.
+
+
+```{r}
+#| label: longest-network-path
+
+# Calculate the length of every connected pathway
+# from the terminal outlet back to upstream nodes.
+#
+# The network is acyclic and each nonterminal node
+# has one downstream connection.
+
+outlet_distances <- igraph::distances(
+  network_graph,
+  v = outlet_nodes,
+  to = igraph::V(network_graph),
+  mode = "in",
+  weights = igraph::E(network_graph)$length_m
+)
+
+stopifnot(
+  all(is.finite(outlet_distances))
+)
+
+
+# Identify the longest connected network pathway.
+
+longest_path_m <- max(
+  outlet_distances
+)
+
+longest_path_km <- longest_path_m / 1000
+
+longest_headwater_node <- colnames(
+  outlet_distances
+)[which.max(outlet_distances)]
+
+longest_headwater_reach <- edges$reach_id[
+  edges$from == longest_headwater_node
+]
+
+
+# Adopt the observed peak lag as the timing reference.
+
+reference_time_hr <- peak_lag_hr
+
+alpha_hr_per_m <- reference_time_hr /
+  longest_path_m
+
+
+stopifnot(
+  longest_headwater_node %in%
+    headwater_nodes,
+  length(longest_headwater_reach) == 1L,
+  abs(longest_path_km - 95.9167) < 0.001
+)
+```
+
+## Routing output verification
+
+```{r}
+#| label: routing-verification
+
+# Import the existing hourly routing results.
+
+routing <- data.table::fread(
+  routing_file,
+  select = c(
+    "time",
+    "reach_id",
+    "strahler_order",
+    "cumulative_travel_time_hr",
+    "source_time",
+    "pulse_value",
+    "lookup_delay_hr",
+    "pulse_state"
+  ),
+  showProgress = FALSE
+)
+
+routing[, UTC := parse_utc(time)]
+
+routing[, source_UTC := parse_utc(source_time)]
+
+
+# Verify the complete reach-level routing table.
+
+stopifnot(
+  nrow(routing) == 1657572L,
+  !anyNA(routing$UTC),
+  !anyNA(routing$source_UTC),
+  !anyNA(routing$pulse_value),
+  all(routing$pulse_value >= 0),
+  setequal(
+    unique(routing$reach_id),
+    reaches$reach_id
+  ),
+  data.table::uniqueN(
+    routing,
+    by = c("UTC", "reach_id")
+  ) == nrow(routing)
+)
+
+
+# Verify hourly rounding of cumulative travel time.
+
+stopifnot(
+  all(
+    routing$lookup_delay_hr ==
+      round(
+        routing$cumulative_travel_time_hr
+      )
+  ),
+  all(
+    as.numeric(routing$source_UTC) ==
+      as.numeric(routing$UTC) -
+      routing$lookup_delay_hr * 3600
+  )
+)
+
+
+# Verify that pulse intensity corresponds to the
+# effective precipitation at each lagged source time.
+
+source_match <- match(
+  as.numeric(routing$source_UTC),
+  as.numeric(effective$UTC)
+)
+
+expected_pulse <- numeric(
+  nrow(routing)
+)
+
+valid_source <- !is.na(
+  source_match
+)
+
+expected_pulse[valid_source] <-
+  effective$effective_precipitation_mm[
+    source_match[valid_source]
+  ]
+
+stopifnot(
+  max(
+    abs(
+      routing$pulse_value -
+        expected_pulse
+    )
+  ) < 1e-6
+)
+
+
+# Summarize the complete routing time index.
+
+routing_hours <- routing[
+  ,
+  .(
+    reach_records = .N,
+    active_reaches = sum(pulse_value > 0)
+  ),
+  by = UTC
+]
+
+stopifnot(
+  nrow(routing_hours) == 49L,
+  all(
+    routing_hours$reach_records ==
+      nrow(reaches)
+  )
+)
+
+
+# Extract maximum modeled cumulative travel time.
+
+maximum_travel_time_hr <- max(
+  routing$cumulative_travel_time_hr
+)
+
+stopifnot(
+  abs(
+    maximum_travel_time_hr -
+      reference_time_hr
+  ) < 1e-8
+)
+
+
+routing_summary <- data.frame(
+  Characteristic = c(
+    "Longest headwater node",
+    "Longest-path headwater reach",
+    "Terminal gage reach",
+    "Longest connected pathway (km)",
+    "Assumed effective travel time (hr)",
+    "Effective travel-time coefficient (hr/m)",
+    "Maximum cumulative modeled travel time (hr)",
+    "Complete hourly routing states",
+    "Total reach-time records"
+  ),
+  Value = c(
+    longest_headwater_node,
+    longest_headwater_reach,
+    terminal_reach_ids,
+    sprintf("%.4f", longest_path_km),
+    reference_time_hr,
+    format(
+      alpha_hr_per_m,
+      scientific = TRUE,
+      digits = 8
+    ),
+    maximum_travel_time_hr,
+    nrow(routing_hours),
+    scales::comma(nrow(routing))
+  )
+)
+
+knitr::kable(
+  routing_summary,
+  caption = "Length-based network routing characteristics."
+)
+```
+
+The longest connected headwater-to-gage pathway is
+approximately `r sprintf("%.2f", longest_path_km)` km.
+
+The maximum modeled cumulative travel time is
+`r maximum_travel_time_hr` hours by construction.
+
+Agreement between the modeled terminal pulse peak and
+the observed discharge peak therefore reflects the
+selected timing assumption rather than independent
+hydrological model validation.
+
+
+# Results and Animation
+
+## Observed discharge hydrograph
+
+```{r}
+#| label: fig-discharge
+#| fig-cap: "Observed hourly discharge during the selected January 2016 analytical storm, including the observed rainfall-to-discharge peak lag."
+#| fig-width: 10
+#| fig-height: 5
+#| dpi: 300
+
+discharge_upper <- ceiling(
+  peak_discharge_m3s * 1.35 / 100
+) * 100
+
+lag_y <- discharge_upper * 0.91
+
+lag_midpoint <- peak_precip_time +
+  as.numeric(
+    difftime(
+      peak_discharge_time,
+      peak_precip_time,
+      units = "secs"
+    )
+  ) / 2
+
+
+ggplot(
+  storm,
+  aes(
+    x = UTC,
+    y = discharge_m3s
+  )
+) +
+
+  geom_line(
+    color = navy,
+    linewidth = 0.9
+  ) +
+
+  annotate(
+    "point",
+    x = peak_discharge_time,
+    y = peak_discharge_m3s,
+    color = navy,
+    size = 3.5
+  ) +
+
+  annotate(
+    "text",
+    x = peak_discharge_time + 2400,
+    y = peak_discharge_m3s +
+      discharge_upper * 0.04,
+    label = paste0(
+      "Peak: ",
+      sprintf("%.2f", peak_discharge_m3s),
+      " m³/s"
+    ),
+    hjust = 0,
+    color = navy,
+    fontface = "bold",
+    size = 3.7
+  ) +
+
+  annotate(
+    "segment",
+    x = peak_precip_time,
+    xend = peak_discharge_time,
+    y = lag_y,
+    yend = lag_y,
+    color = secondary_text
+  ) +
+
+  annotate(
+    "segment",
+    x = peak_precip_time,
+    xend = peak_precip_time,
+    y = lag_y - 25,
+    yend = lag_y + 25,
+    color = secondary_text
+  ) +
+
+  annotate(
+    "segment",
+    x = peak_discharge_time,
+    xend = peak_discharge_time,
+    y = lag_y - 25,
+    yend = lag_y + 25,
+    color = secondary_text
+  ) +
+
+  annotate(
+    "text",
+    x = lag_midpoint,
+    y = lag_y + 40,
+    label = paste0(
+      peak_lag_hr,
+      "-hour lag"
+    ),
+    color = navy,
+    fontface = "bold"
+  ) +
+
+  scale_x_datetime(
+    date_breaks = "6 hours",
+    date_labels = "%d %b\n%H:%M",
+    timezone = "UTC"
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, discharge_upper),
+    labels = scales::label_comma()
+  ) +
+
+  labs(
+    title = "Observed Discharge Hydrograph",
+    subtitle = "USGS streamgage 11478500 | Observed only",
+    x = "Date and time (UTC)",
+    y = expression(Discharge~(m^3/s))
+  ) +
+
+  report_theme
+```
+
+Observed discharge reached a maximum of
+**`r sprintf("%.2f", peak_discharge_m3s)` m³/s**
+at `r format_utc(peak_discharge_time)`.
+
+The hydrograph represents observed discharge only.
+No modeled discharge hydrograph was produced.
+
+
+## Observed hourly precipitation
+
+```{r}
+#| label: fig-precipitation
+#| fig-cap: "Observed hourly precipitation at CDEC Bridgeville station during the selected January 2016 analytical storm."
+#| fig-width: 10
+#| fig-height: 5
+#| dpi: 300
+
+ggplot(
+  storm,
+  aes(
+    x = UTC,
+    y = precip_mm
+  )
+) +
+
+  geom_col(
+    fill = precip_color,
+    width = 3600 * 0.84
+  ) +
+
+  annotate(
+    "point",
+    x = peak_precip_time,
+    y = peak_precip_mm,
+    color = navy,
+    size = 3.2
+  ) +
+
+  annotate(
+    "text",
+    x = peak_precip_time + 2400,
+    y = peak_precip_mm + 0.6,
+    label = paste0(
+      "Peak: ",
+      sprintf("%.3f", peak_precip_mm),
+      " mm/hr"
+    ),
+    color = navy,
+    fontface = "bold",
+    hjust = 0,
+    size = 3.7
+  ) +
+
+  scale_x_datetime(
+    date_breaks = "6 hours",
+    date_labels = "%d %b\n%H:%M",
+    timezone = "UTC"
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 16),
+    breaks = seq(0, 15, by = 5)
+  ) +
+
+  labs(
+    title = "Observed Hourly Precipitation",
+    subtitle = "CDEC Bridgeville station (BGV)",
+    x = "Date and time (UTC)",
+    y = "Precipitation (mm/hr)"
+  ) +
+
+  report_theme
+```
+
+The maximum observed hourly precipitation was
+**`r sprintf("%.3f", peak_precip_mm)` mm/hr**
+at `r format_utc(peak_precip_time)`.
+
+The observed discharge peak occurred
+`r peak_lag_hr` hours after the observed precipitation
+peak.
+
+
+## Storm metrics
+
+```{r}
+#| label: storm-metrics
+
+storm_metrics <- data.frame(
+  Metric = c(
+    "Watershed area",
+    "Analytical event start",
+    "Analytical event end",
+    "Elapsed analytical event duration",
+    "Hourly observations",
+    "Total observed precipitation",
+    "Maximum hourly precipitation",
+    "Rainfall peak time",
+    "Peak observed discharge",
+    "Discharge peak time",
+    "Observed rainfall-to-discharge lag",
+    "Total observed discharge volume",
+    "Estimated baseflow volume",
+    "Estimated direct runoff volume",
+    "Estimated direct runoff depth",
+    "Basin-wide runoff coefficient",
+    "Total effective precipitation",
+    "Maximum effective precipitation",
+    "Maximum effective precipitation time",
+    "Longest connected network pathway",
+    "Assumed maximum effective travel time",
+    "Effective travel-time coefficient",
+    "Maximum cumulative modeled travel time"
+  ),
+  Value = c(
+    paste0(
+      sprintf("%.2f", basin_area_km2),
+      " km²"
+    ),
+    format_utc(event_start),
+    format_utc(event_end),
+    paste(event_duration_hr, "hours"),
+    nrow(storm),
+    paste0(
+      sprintf("%.2f", total_precip_mm),
+      " mm"
+    ),
+    paste0(
+      sprintf("%.3f", peak_precip_mm),
+      " mm/hr"
+    ),
+    format_utc(peak_precip_time),
+    paste0(
+      sprintf("%.2f", peak_discharge_m3s),
+      " m³/s"
+    ),
+    format_utc(peak_discharge_time),
+    paste(peak_lag_hr, "hours"),
+    paste0(
+      scales::comma(
+        round(observed_volume_m3)
+      ),
+      " m³"
+    ),
+    paste0(
+      scales::comma(
+        round(baseflow_volume_m3)
+      ),
+      " m³"
+    ),
+    paste0(
+      scales::comma(
+        round(direct_runoff_volume_m3)
+      ),
+      " m³"
+    ),
+    paste0(
+      sprintf("%.4f", direct_runoff_depth_mm),
+      " mm"
+    ),
+    sprintf("%.6f", runoff_coefficient),
+    paste0(
+      sprintf("%.4f", total_effective_mm),
+      " mm"
+    ),
+    paste0(
+      sprintf("%.4f", peak_effective_mm),
+      " mm/hr"
+    ),
+    format_utc(peak_effective_time),
+    paste0(
+      sprintf("%.4f", longest_path_km),
+      " km"
+    ),
+    paste(reference_time_hr, "hours"),
+    paste0(
+      format(
+        alpha_hr_per_m,
+        scientific = TRUE,
+        digits = 8
+      ),
+      " hr/m"
+    ),
+    paste(maximum_travel_time_hr, "hours")
+  )
+)
+
+knitr::kable(
+  storm_metrics,
+  caption = "Summary of observed, calculated, and modeled storm-event characteristics."
+)
+```
+
+
+## Synchronized storm-pulse animation
+
+The animation combines three synchronized components:
+
+1. **Modeled network pulse:** Stream line width represents
+   Strahler order, and blue color intensity represents
+   lagged effective precipitation. Reaches without an
+   active positive pulse remain muted. The USGS discharge
+   gage is represented by a red point.
+
+2. **Observed discharge:** The hydrograph displays observed
+   discharge, the maximum discharge, the observed peak lag,
+   and a moving vertical time cursor.
+
+3. **Observed hourly precipitation:** Precipitation bars
+   display the observed hourly rainfall series, the maximum
+   hourly precipitation, and the same moving time cursor.
+
+The animation uses a shortened visualization period
+relative to the full analytical storm.
+
+The visualization begins on January 17, 2016, at
+09:00 UTC and ends on January 18, 2016, at 17:00 UTC.
+
+This shorter period is used exclusively for presentation.
+The analytical event, runoff calculations, and full
+network routing dataset retain their original temporal
+extent.
+
+
+```{r}
+#| label: animation-verification
+
+animation_start <- as.POSIXct(
+  "2016-01-17 09:00:00",
+  tz = "UTC"
+)
+
+animation_end <- as.POSIXct(
+  "2016-01-18 17:00:00",
+  tz = "UTC"
+)
+
+animation_times <- seq(
+  animation_start,
+  animation_end,
+  by = "hour"
+)
+
+animation_frame_count <- length(
+  animation_times
+)
+
+animation_fps <- 2
+
+animation_duration_seconds <-
+  animation_frame_count /
+  animation_fps
+
+
+# Identify the final positive routed pulse anywhere
+# in the network.
+
+last_positive_pulse_time <- max(
+  routing$UTC[
+    routing$pulse_value > 0
+  ]
+)
+
+
+# Verify that the animation retains every positive
+# modeled network pulse.
+
+omitted_positive_records <- routing[
+  (
+    UTC < animation_start |
+      UTC > animation_end
+  ) &
+    pulse_value > 0,
+  .N
+]
+
+
+stopifnot(
+  animation_frame_count == 33L,
+  omitted_positive_records == 0L,
+  last_positive_pulse_time < animation_end,
+  all(animation_times %in% routing$UTC),
+  file.exists(animation_file),
+  file.exists(static_animation_file)
+)
+
+
+animation_summary <- data.frame(
+  Characteristic = c(
+    "Visualization start",
+    "Visualization end",
+    "Hourly scientific frames",
+    "Playback rate",
+    "Expected scientific playback duration",
+    "Final positive modeled pulse",
+    "Positive modeled pulse records omitted"
+  ),
+  Value = c(
+    format_utc(animation_start),
+    format_utc(animation_end),
+    animation_frame_count,
+    paste(animation_fps, "frames/sec"),
+    paste(animation_duration_seconds, "seconds"),
+    format_utc(last_positive_pulse_time),
+    omitted_positive_records
+  )
+)
+
+knitr::kable(
+  animation_summary,
+  caption = "Final animation visualization characteristics."
+)
+```
+
+### Final animation
+
+<video controls preload="metadata" width="100%" poster="figures/VanDuzen_Storm_Pulse_Static_Test_Hr_11.jpg">
+  <source src="outputs/VanDuzen_Storm_Pulse_Animation.mp4" type="video/mp4">
+  Your browser does not support embedded video playback.
+</video>
+
+[Open or download the complete MP4 animation](outputs/VanDuzen_Storm_Pulse_Animation.mp4)
+
+### Static animation fallback
+
+![Representative storm-pulse animation frame at event hour 11, January 17, 2016, at 20:00 UTC.](figures/VanDuzen_Storm_Pulse_Static_Test_Hr_11.jpg)
+
+The representative static frame illustrates the variation
+in modeled pulse intensity throughout the connected
+synthetic stream network during the selected event.
+
+
+# Assumptions and Limitations
+
+The project intentionally uses a simplified,
+one-dimensional hydrological visualization model.
+
+Its principal assumptions and limitations are:
+
+- **Precipitation representation:** Observed precipitation
+  from one CDEC station represents the entire watershed.
+  Spatial variability in rainfall is not explicitly modeled.
+
+- **Runoff coefficient:** One constant basin-wide runoff
+  coefficient is used to calculate hourly effective
+  precipitation. Infiltration, interception, storage,
+  and other runoff-generation processes are not modeled
+  separately.
+
+- **Baseflow separation:** Direct runoff volume is estimated
+  using constrained linear baseflow separation. The
+  incomplete discharge recession introduces uncertainty
+  into the runoff estimate.
+
+- **Synthetic stream network:** Network geometry depends
+  on DEM resolution, hydrological conditioning, and the
+  selected stream-initiation threshold. Local endpoint
+  slope anomalies are retained as descriptive attributes.
+
+- **Effective travel time:** The observed rainfall-to-
+  discharge peak lag is used to define the maximum
+  effective modeled travel time. It is not an independent
+  measurement of physical water velocity.
+
+- **Hourly temporal resolution:** Fractional cumulative
+  travel times are rounded to whole hours when retrieving
+  the effective precipitation signal. Subhourly variation
+  in modeled pulse arrival is not represented.
+
+- **Pulse translation:** The network displays delayed
+  versions of a common basin-wide effective precipitation
+  signal. The model does not simulate hydraulic storage,
+  attenuation, or volumetric accumulation at junctions.
+
+- **Model scope:** Network color represents lagged
+  effective precipitation rather than measured or modeled
+  absolute reach-scale discharge. Physical velocity,
+  channel depth, and flood inundation are not calculated.
+
+The following quantities must therefore remain distinct:
+
+| Quantity | Scientific classification |
+|---|---|
+| Hourly precipitation | Observed |
+| Discharge at the USGS gage | Observed |
+| Effective precipitation | Calculated |
+| Reach-level pulse arrival and intensity | Modeled |
+| Effective travel-time reference | Assumed |
+
+The animation demonstrates how an effective precipitation
+signal can be translated through a connected stream
+network using a transparent, reproducible length-based
+routing rule.
+
+It should not be interpreted as a physically calibrated
+hydraulic simulation.
+
+
+# Data Sources and Reproducibility
+
+## Data sources
+
+**USGS National Map LiDAR Explorer**
+
+High-resolution lidar-derived elevation data used for
+watershed delineation and synthetic stream-network
+development.
+
+<https://apps.nationalmap.gov/lidar-explorer/>
+
+**California Data Exchange Center**
+
+Bridgeville precipitation station (BGV), sensor 16.
+
+<https://cdec.water.ca.gov/>
+
+**United States Geological Survey**
+
+Observed discharge at streamgage 11478500.
+
+<https://waterdata.usgs.gov/>
+
+## Principal reproducibility datasets
+
+| File | Description |
+|---|---|
+| `data/Van_Duzen_Final_Project.gpkg` | Validated watershed boundary, synthetic stream network, and gage location |
+| `data/VanDuzen_January_2016_Hourly_Event_Data.csv` | Prepared hourly precipitation and discharge observations |
+| `data/event_with_effective_precipitation.csv` | Calculated hourly effective precipitation |
+| `data/VanDuzen_Network_Pulse_Routing.csv` | Complete hourly reach-level routing results |
+| `R/VanDuzen_Storm_Pulse_Animation.R` | Reproducible animation-generation script |
+| `outputs/VanDuzen_Storm_Pulse_Animation.mp4` | Final synchronized animation |
+| `figures/VanDuzen_Storm_Pulse_Static_Test_Hr_11.jpg` | Static animation fallback |
+| `index.qmd` | Executable Quarto report source |
+| `index.html` | Rendered HTML scientific report |
+
+The GeoPackage, prepared historical precipitation dataset,
+and complete routing table are distributed as losslessly
+compressed ZIP archives. Extract them into the data/
+directory before reproducing the analysis.
+
+The associated R scripts document event preparation,
+spatial verification, effective precipitation calculation,
+network connectivity, effective travel-time calculation,
+pulse routing, and animation production.
+
+Relative file paths are used throughout this report to
+support reproducibility and subsequent web publication.
+
+## Software and packages
+
+ArcGIS Pro was used for DEM-based watershed delineation
+and synthetic stream-network preparation.
+
+R and RStudio were used for hydrological data processing,
+scientific calculations, network analysis, visualization,
+and animation.
+
+Quarto and Knitr were used to generate this reproducible
+HTML report.
+
+```{r}
+#| label: software-versions
+
+report_packages <- c(
+  "sf",
+  "ggplot2",
+  "data.table",
+  "igraph",
+  "scales",
+  "ggspatial",
+  "knitr",
+  "rmarkdown",
+  "cowplot",
+  "patchwork",
+  "ragg",
+  "av"
+)
+
+software_versions <- data.frame(
+  Package = report_packages,
+  Version = vapply(
+    report_packages,
+    function(pkg) {
+
+      if (requireNamespace(pkg, quietly = TRUE)) {
+
+        as.character(
+          packageVersion(pkg)
+        )
+
+      } else {
+
+        "Not installed"
+
+      }
+
+    },
+    FUN.VALUE = character(1)
+  )
+)
+
+knitr::kable(
+  software_versions,
+  caption = "Installed R package versions associated with the project workflow."
+)
+
+cat(R.version.string)
+```
