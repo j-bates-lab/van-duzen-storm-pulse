@@ -305,11 +305,15 @@ without executing the R analysis.
 
 ## Published Resources
 
-The rendered report is intended for publication through
-GitHub Pages.
+- [Complete scientific report](https://j-bates-lab.github.io/van-duzen-storm-pulse/)
+- [Public GitHub repository](https://github.com/j-bates-lab/van-duzen-storm-pulse)
+- [Zenodo permanent archive — Version v1.0.0](https://zenodo.org/records/25099600)
+- [Version-specific DOI: 10.5281/zenodo.25099600](https://doi.org/10.5281/zenodo.25099600)
+- [All-versions DOI: 10.5281/zenodo.25099599](https://doi.org/10.5281/zenodo.25099599)
 
-The permanent archival DOI will be added following
-completion of the project archive in Zenodo.
+The GitHub repository serves as the active project repository.
+Zenodo preserves the released version as a permanent,
+citable scientific archive.
 
 ## Acknowledgments
 
